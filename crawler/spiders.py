@@ -25,7 +25,7 @@ import scrapy
 from scrapy.http import Response, TextResponse
 from dataclasses import dataclass, field
 from typing import Any
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterable, Iterator
 import logging
 from protego import Protego
 from scrapy.crawler import AsyncCrawlerProcess
@@ -258,6 +258,27 @@ for site in SITES:
 
 # --- sitemaps, then pages ------------------------------------
 
+
+@dataclass(frozen=True)
+class SitemapEntry:
+    """One page listed in a sitemap."""
+    url: str
+    lastmod: str | None = None # check how is written in the sitemap
+
+
+@dataclass
+class SitemapReader:
+    max_entries: int = 100_000 # protects memory; MAX_PAGES is applied later, after filtering
+    max_files: int = 200 #
+    entries: list[SitemapEntry] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list) # e.g "https://x.org/sitemap.xml: HTTP 503"
+    truncated: bool = False # more pages or sitemap files than the limits: the list is incomplete
+    pending: int = 0    # sitemap files asked for and not answered yet
+    _files: set[str] = field(default_factory=set)
+    _pages: set[str] = field(default_factory=set)
+
+
+
 @dataclass
 class CrawlJob:
     """
@@ -266,6 +287,7 @@ class CrawlJob:
     #settings: CrawlerSettings
     robots: dict[str, RobotsRules] # host -> its robots.txt rules
     sitemap_urls: list[str] # where reading the sitemaps starts
+    reader: SitemapReader = field(default_factory=SitemapReader) # the sitemap file read so far
     
 
 
@@ -274,5 +296,37 @@ class SiteSpider(scrapy.Spider):
 
     name = "site"
 
-    def __init__(self, job: ):
+    def __init__(self, job: CrawlJob, **kwargs) -> None:
         super().__init__()
+        self.job = job
+
+
+
+    async def start(self) -> AsyncIterator[scrapy.Request]:
+        reader = self.job.reader
+
+        for request in self._sitemap_requests([url for url in self.job.sitemap_urls if reader.want(url)]):
+            yield request
+
+
+
+    def _sitemap_requests(self, urls: Iterable[str]) -> Iterator[scrapy.Request]:
+        """
+        Yield a request for each sitemap file in `urls` (already counted by reader.want).
+        """
+        for url in urls:
+            try:
+                request = scrapy.Request(
+                    url, 
+                    callback= self.parse_sitemap,
+                    priority= 1_000_000,
+                    cb_kwargs={"sitemap", url},
+                    dont_filter= True,
+                    meta={"handle_httpstatus_list": ERROR_STATUSES},
+                )
+
+            except ValueError as exc:
+                self.job.reader.failed(url, f"Not a valid address ({exc})")
+                continue
+
+            yield request
