@@ -29,15 +29,16 @@ from collections.abc import AsyncIterator, Iterable, Iterator
 import logging
 from protego import Protego
 from scrapy.crawler import AsyncCrawlerProcess
-
-
+import gzip
+import io
+from defusedxml import ElementTree
 
 
 logger = logging.getLogger("crawler.spiders")
 
 ERROR_STATUSES = list(range(400, 600))
 
-
+MAX_SITEMAP_BYTES = 50_000_000 # the sitemap protocol's own limit (uncompressed)
 
 # This is not data validation ~ data validation happens in config.py ~ Pydantic
 # It holds website's robots.txt rules and crawler asks three questions before downloading
@@ -170,9 +171,13 @@ class RobotsSpider(scrapy.Spider):
     # Make request to the URL and handle handle for each response downloaded. It parses the response (HTML), extract scraped data as dicts
     # response object is when we get the response back from the website in HTML and send it to this method to parse it
     async def parse_robots(self, response:Response, site:str):
-        """Turn the robot.txt answer into RobotsRules. robots.txt is plain text: no CSS selector """
+        """Turn the robots.txt answer into RobotsRules. robots.txt is plain text: no CSS selector """
         if isinstance(response, TextResponse):
             text = response.text
+            body = response.body
+            print("="*100)
+            print(body)
+            print("="*100)
         else:
             text = response.body.decode("utf-8", "replace")
 
@@ -195,15 +200,6 @@ class RobotsSpider(scrapy.Spider):
         # }
   
 
-
-
-
-async def run_robots_spider() -> dict[str, RobotsRules]:
-    """
-    Returns {site: it is robots.txt rules} for every site in CRAWL_SITES
-    """
-
-    found: dict[str, RobotsRules] = {}
 
 
 
@@ -256,6 +252,112 @@ for site in SITES:
 
 
 
+
+
+
+
+
+def _local(tag: str) -> str:
+    """
+    Return an XML tag name without its namespace. Example: "{http://...}loc" -> "loc".
+    """
+    return tag.rsplit("}",1)[-1]
+
+
+CHUNK_SIZE = 1024 * 1024 # int: 1 MB
+
+def _gunzip_limited(data: bytes, limit: int) -> bytes:
+    """
+    Return gzip 'data' decompressed, or raise ValueError if it grows past 'limit' bytes.
+
+    A tiny .gz file can expand to gigabyte (a "zip bomb"), so it is read in pieces.
+
+    io.BytesIO(data): GzipFile reads from a file, but data is bytes in memory. BytesIO wraps the bytes so the look like a file
+    """
+    out = bytearray()
+    compressed = io.BytesIO(data)
+
+    try: 
+        # GzipFile: unzips while you read; 'with' closes it at the end
+        with gzip.GzipFile(fileobj=compressed) as stream:
+            while True:
+                chunk = stream.read(CHUNK_SIZE) # bytes: up to 1 MB of unzipped datra
+
+                if not chunk:
+                    break   # b"" (empty): the whole file is unzipped
+
+
+                out += chunk
+
+
+                if len(out)> limit:
+                    raise ValueError(f"sitemap is over {limit} bytes once unzipped")
+
+    except EOFError as exc:
+        raise ValueError(f"gzip file is cut off: {exc}") from exc
+
+
+    return bytes(out)   # bytes: what parse_sitemap passes to the XML parser
+                
+
+
+
+
+
+
+# It turns one sitemap file into 2 lists: the pages, and the child sitemaps
+def parse_sitemap(data: bytes):
+    """
+    Parse one sitemap file; return (page entries, child sitemap URLs).
+
+    Handles both a <urlset> (pages) and <sitemapindex> (links to more sitemaps), and gzip-compressed files.
+    Raises ValueError if the XML is invalid or unsafe.
+
+    Data is bytes because a sitemap can be gzip_compressed(sitemap.xml.gz). That's binary data, and turning it into text would break it.
+    
+    
+    """
+
+    # If the data starts with b"\x1f\x8b" (the signature of a zip file), it unzips it with _gunzip_limited
+    if data[:2] == b"\x1f\x8b":
+        data = _gunzip_limited(data, MAX_SITEMAP_BYTES)
+
+    try:
+        # It prses the XML with defusedxml, which refuses XML bombs. Bad XML raises value error
+        root = ElementTree.fromstring(data)
+
+    except Exception as exc: # ParseError and defusedxml's security errors
+        raise ValueError(f"invalid sitemap XML: {exc}") from exc
+
+
+    pages: list[SitemapEntry] = []
+    childern: list[str] = []
+
+
+    # It checks the root tags. <urlset> list pages, and <sitemapindex> lists more sitemap files.
+    kind = _local(root.tag)
+
+    for item in root:
+        values = {_local(child.tag): (child.text or "").strip() for child in item}
+
+        loc = values.get("loc")
+        if not loc:
+            continue
+
+        if kind == "sitemapindex":
+            childern.append(loc)
+
+        elif kind == "urlset":
+            pages.append(SitemapEntry(url=loc, lastmod=values.get("lastmod") or None))
+
+    # It returns both lists
+    return pages, childern
+
+
+
+
+
+
 # --- sitemaps, then pages ------------------------------------
 
 
@@ -278,6 +380,37 @@ class SitemapReader:
     _pages: set[str] = field(default_factory=set)
 
 
+    def want(self, url: str) -> bool:
+        """Return True, and count it as pending, if sitemap file 'url' should be fetched."""
+        if url in self._files:
+            return False
+
+        if len(self._files) >= self.max_files:
+            self.truncated = True
+            return False
+
+        self._files.add(url)
+        self.pending += 1
+        return True
+
+
+    def read(self, url: str, status: int, body: bytes) -> list[str]:
+        """
+        Record one sitemap answer; return the child sitemap files to fetch next.
+
+        - url(str): which sitemap file this answer belongs to.
+        - status(int): the HTTP code. Anyhting other than 200 is recorded in errors.
+        - body(bytes): the file exactly as the server sent it (Scrapy response.body)
+        """
+
+        self.pending -=1
+        if status != 200:
+            self.errors.append(f"{url}: HTTP {status}")
+            return []
+
+
+
+
 
 @dataclass
 class CrawlJob:
@@ -291,14 +424,28 @@ class CrawlJob:
     
 
 
+
+
+
+# Inheriting the methods from Spider (Inheritance happens here)
 class SiteSpider(scrapy.Spider):
-    """Reads the sitemaps, then download the pages; yields one FetchResult per page."""
+    """
+    Reads the sitemaps, then download the pages; yields one FetchResult per page.
+    
+    Method 1: start()   -   A request for each sitemap file
+    Method 2: parse_sitemap()   -   A Request for each child sitemap (from a sitemap index), then, once every sitemap is read, a Request for each page (from _page_requests())
+    Method 3: parse_page()  -   one FetchResult per page, which goes to the pipeline that saves it   
+    """
 
     name = "site"
 
-    def __init__(self, job: CrawlJob, **kwargs) -> None:
-        super().__init__()
+    # **kwargs ~ collect every extra keywords argument into dict. Our initializer takes only job 
+    def __init__(self, job: CrawlJob, **kwargs: Any) -> None:
+        super().__init__(**kwargs) # Inherit methods from parent class + the extras
+        # job is CrawlJob - run.py creates it and passes job=job when it starts crawl. It reads the inputs from it (settings, robots rules, sitemap URLs) and write the results into it (entries, planned, handled)
+        # So after crawl run.py sees everything the spider wrote (it is a same object, not a copy)
         self.job = job
+
 
 
 
@@ -309,10 +456,16 @@ class SiteSpider(scrapy.Spider):
             yield request
 
 
-
+    # Iterable: Anything I can loop over, like list, tuple, str, dict or set. When I need to loop more than once
+    # Iterator or generator: The object does the looping. when items arrive one at a time, or there are too many to hold in memory, and one pass is enough.
     def _sitemap_requests(self, urls: Iterable[str]) -> Iterator[scrapy.Request]:
         """
         Yield a request for each sitemap file in `urls` (already counted by reader.want).
+
+        _sitemap_requests
+            - urls are sitemap files (e.g. https://site/sitemap.xml), not sites or pages
+            - Each yield gives on scrapy.Request: an order to "download this sitemap file then call parse_sitemap. It is not the page list.
+            - It goes to Scrapy. start() passes each request on, and Scrapy downloads it.
         """
         for url in urls:
             try:
@@ -330,3 +483,17 @@ class SiteSpider(scrapy.Spider):
                 continue
 
             yield request
+
+
+    def parse_sitemap(self, response: Response, sitemap: str) -> Iterator[scrapy.Request]:
+        for request in self._sitemap_requests(self.job.reader.read(sitemap, response.status, response.body)):
+            yield request
+
+
+
+    
+
+   
+
+
+    
