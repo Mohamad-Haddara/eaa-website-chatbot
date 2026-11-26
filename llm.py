@@ -11,14 +11,16 @@ Knows about: Azure endpoint, key, deployment, retries, timeouts
 - Debugging is easier. If streaming from Azure breaks, look in llm.py. If the prompt or the SSE format is wrong, look in chat.py.
 
 
-
+AsyncOpenAI from 
 """
 
+
+TEXT_DELTA = "response.output_text.delta"
 
 import asyncio
 
 
-from openai import AsyncOpenAI, BadRequestError
+from openai import AsyncOpenAI, BadRequestError # OpenAI SDK
 from typing import Protocol
 from dotenv import load_dotenv
 from typing import AsyncIterator
@@ -30,12 +32,13 @@ from models import TokenUsage
 load_dotenv()
 
 
+
 class ContentFilteredError(Exception):
     """
     Raised when the Azure content filter blocks the question or the answer.
     """
 
-# Our Protocol (Interface)
+# Our Protocol (Interface) ~ contract - It is a list of methods an object must have: their names, what goes it and what comes out.
 class ChatModel(Protocol):
     """What the code needs from a model. AzureChatModel provide it."""
 
@@ -49,10 +52,10 @@ class ChatModel(Protocol):
         Return one short completion as plain text (used to rewrite follow-up questions)
         """
 
-    # async def close(self):
-    #     """
-    #     Close network connections.
-    #     """
+    async def close(self):
+         """
+         Close network connections.
+         """
 
 
 
@@ -70,6 +73,7 @@ class AzureChatModel:
     # set: api_key, api_version, azure_endpoint, azure_deployment (using os.environ)
     def __init__(self):
         self._aclient = AsyncOpenAI(
+            
             timeout=60.0, # Maximum time to wait for a response before rasing error.
             max_retries=2 # Number of automatic retries on transit errors (408, 409, 429 rate limits, and 5xx server error)
         )
@@ -83,7 +87,11 @@ class AzureChatModel:
         # Set the temperature
 
     # Define chat stream asynchronous generator method that yields each output token from the API.
-    async def chat_stream(self, user_prompt, usage: TokenUsage, model: str = "gpt-4o-mini") -> AsyncIterator[str]:
+    async def chat_stream(self, 
+                          user_prompt:str,
+                            usage: TokenUsage, 
+                            model: str = "gpt-4o-mini", # in Azure this must be DEPLOYMENT name
+                            ) -> AsyncIterator[str]:
         """
         Yield (output token) answer text as it is generated, and fill 'usage' from the last chunk.
 
@@ -91,6 +99,8 @@ class AzureChatModel:
         """
 
         try:
+
+            # stream: AsyncStream[ChatCompletionChunk], an open HTTP connection to Azure
             stream = await self._aclient.chat.completions.create(
                 messages=[
                 {
@@ -102,7 +112,7 @@ class AzureChatModel:
                 # Set the stream = True to recieve output stream from the API instead of the full response at once
                 stream=True,
                 # Config parameter used during streaming requests to control how stream behaves - To append an extra, final chunk in the Server-Sent Events (SSE) stream. 
-                stream_options= {"include_usage": True}
+                stream_options= {"include_usage": True} # adds one final chunk with token usage
                 )
 
         # BadRequestError ~ HTTP 400 ~ occurs when OpenAI rejects our request because the input data, parameters, or formatting do not meet requirements. (Ex: exceeding context window, invalid parameter, content policy violation)
@@ -111,30 +121,36 @@ class AzureChatModel:
 
 
         try:
-            # Loop over the stream and yield each output token or return an empty string if delta.content is empty. 
-            async for chunk in stream:
-                if chunk.usage: # only the final chunk contain usage. In final chunk the usage field contains the total token usage for the entire request (prompt tokens, completion tokens, and total tokens)
+            # Passing those pieces to the user
+            # Loop over the stream and yield each output token 
+            async for chunk in stream:  #chunk: ChatCompletionChunk
+                if chunk.usage: # only the final chunk carries usage. In final chunk the usage field contains the total token usage for the entire request (prompt tokens, completion tokens, and total tokens)
                     usage.prompt_tokens = chunk.usage.prompt_tokens
                     usage.completion_tokens = chunk.usage.completion_tokens
                     details = chunk.usage.completion_tokens_details
-                    usage.reasoning_tokens = (details.reasoning_tokens or 0) if details else 0
+                    if details is not None and details.reasoning_tokens is not None:
+                        usage.reasoning_tokens = details.reasoning_tokens
+                    else:
+                        usage.reasoning_tokens = 0
+
 
                 for choice in chunk.choices: 
                     # after looping over data stream and yield token
                     #yield f"data: {chunk.choices[0].delta.content or ''}\n\n"
                     #await asyncio.sleep(0.2) # slow down the streaming rate to reduce back pressure to the client
-
+                    
                     if choice.delta and choice.delta.content:
-                        yield choice.delta.content
+                        # content: str | None = chunk.choices[0].delta.content
+                        yield choice.delta.content # Send one str (e.g. "Hel") goes up to the service, then PAUSES here
 
-                    if choice.finish_reason:
+                    if choice.finish_reason:    # "stop", "length" or "content_filter"
                         usage.finish_reason = choice.finish_reason
 
 
-            yield "[Done]\n\n"
+            
 
         finally:
-            await stream.close()
+            await stream.close()    # runs after the last chunk, or visitor leaves mid-answer
 
         if usage.finish_reason == "content_filter":
             raise ContentFilteredError()

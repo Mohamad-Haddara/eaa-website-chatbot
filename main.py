@@ -97,7 +97,7 @@ async def health() -> dict[str, str]:
     }
 
 
-# Implementing SSE (POST) endpoint on the server
+# Implementing SSE (POST) endpoint on the server (route)
 @app.post("/api/chat")
 async def chat(body:ChatRequest, request: Request):
     """
@@ -119,10 +119,13 @@ async def chat(body:ChatRequest, request: Request):
     logger.info(f"Request ID: {request_id}")
 
     
+    
 
     # Get the origin (tell us which website sent the request)
     origin: str = (request.headers.get("origin") or "").rstrip("/")
     logger.info(f"Origin: {origin}")
+
+   
     
 
     # Extract question - question without leading/trailing spaces
@@ -149,9 +152,10 @@ async def chat(body:ChatRequest, request: Request):
 
     # Pass the chat stream generator to the StreamResponse to forward the output stream as it is being generated to the client
     # Set the media_type: "text/event-stream" as per SSE specifications so that the browsers can handle the response correctly 
+    # browser recieve the text chunk by chunk
     return StreamingResponse(
         content=service.stream(body, request_id, lang), # AsyncIterator[str]
-        media_type="text/event-stream; charset=utf-8",
+        media_type="text/event-stream; charset=utf-8", # server-sent event
         headers={
             # MISTAKE (missing): without these, proxies or caches can hold back the events
             "Cache-Control": "no-cache",
