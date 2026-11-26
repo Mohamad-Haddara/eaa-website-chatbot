@@ -1,499 +1,350 @@
+"""The Scrapy side of the crawler: downloading, politely.
+
+Each run is two short Scrapy crawls on the same event loop (see crawler/reactor.py):
+1. RobotsSpider reads every site's robots.txt.
+2. SiteSpider reads the sitemaps, then downloads the pages crawler/run.py says are due, most
+   important first. Each result goes to PageSyncPipeline, which saves it at once.
+
+Scrapy brings the downloading: one gap between requests per site (DOWNLOAD_SLOTS), a retry
+for timeouts, 429s and 5xx, redirects, size and time limits, and a graceful stop when the
+time budget runs out (downloads still going STOP_GRACE_SECONDS later are dropped).
+What the answers mean, and what to keep or delete, is crawler/run.py's.
 """
-The Scrapy side of the crawler: downloading, politely.
 
-
-Scrapy brings the downloading: one gap between requests per site (DOWNLOAD_SLOTS), a retry for timeout,
-429s and 5xx, redirects, size and time limits, and a graceful stop when the time budget runs out 
-(downloads still going STOP_GRACE_SECONDS later are dropped).
-
-What the answers mean, and what to keep or delete, is crawler/run.py
-
-
-- scrapy runspider spiders
-- to see what HTML Scrapy actually downloaded: scrapy shell url (what scrapy sees)
-response.css to select data or elements.
-
-Spider - is a python class that defines how to crawl a website (or group of websites), follow links, and extract structured data from web pages
-
-We have multiple spider:
-1) Robots
-"""
+from __future__ import annotations
 
 import asyncio
+import logging
+import time
+from collections.abc import AsyncIterator, Iterable, Iterator
+from typing import Any
 
 import scrapy
+from scrapy import signals
+from scrapy.crawler import AsyncCrawlerRunner, Crawler
 from scrapy.http import Response, TextResponse
-from dataclasses import dataclass, field
-from typing import Any
-from collections.abc import AsyncIterator, Iterable, Iterator
-import logging
-from protego import Protego
-from scrapy.crawler import AsyncCrawlerProcess
-import gzip
-import io
-from defusedxml import ElementTree
+from scrapy.spidermiddlewares.httperror import HttpError
+from twisted.python.failure import Failure
+
+from config import CrawlerSettings
+from crawler.run import (
+    CrawlJob,
+    FetchResult,
+    classify_answer,
+    plan_fetches,
+    read_page,
+    retry_after_seconds,
+    select_urls,
+)
+from sitemap import MAX_SITEMAP_BYTES, RobotsRules, lastmod_time, robots_from_response
+from local_crawl import blob_name_for
 
 
-logger = logging.getLogger("crawler.spiders")
 
+log = logging.getLogger("crawler.spiders")
+
+SITEMAP_PRIORITY = 1_000_000  # sitemaps go before pages, whose priorities count down from their number
+STOP_GRACE_SECONDS = 300.0  # after the time budget, downloads under way get this long to finish, then are dropped
+# The error answers our callbacks read themselves (404, 503...). Redirects (3xx) are left out on
+# purpose: Scrapy follows a redirect only when its status isn't in this list
+# (meta "handle_httpstatus_all" would stop every redirect, robots.txt ones included).
 ERROR_STATUSES = list(range(400, 600))
 
-MAX_SITEMAP_BYTES = 50_000_000 # the sitemap protocol's own limit (uncompressed)
 
-# This is not data validation ~ data validation happens in config.py ~ Pydantic
-# It holds website's robots.txt rules and crawler asks three questions before downloading
-@dataclass
-class RobotsRules:
+def scrapy_settings(settings: CrawlerSettings, gaps: dict[str, float] | None = None, time_budget: float = 0.0) -> dict[str, Any]:
+    """Return the Scrapy settings for a crawl. `gaps` is {host: seconds between requests}.
+
+    Example: scrapy_settings(s, {"www.example.org": 10.0})["DOWNLOAD_SLOTS"]
+             -> {"www.example.org": {"delay": 10.0, "concurrency": 4, "jitter": 0}}
     """
-    A site's robots.txt, parsed with Protego (the parser Scrapy uses).
+    slots = {host: {"delay": gap, "concurrency": settings.concurrency, "jitter": 0} for host, gap in (gaps or {}).items()}
+    return {
+        "USER_AGENT": settings.user_agent,
+        "DEFAULT_REQUEST_HEADERS": {"Accept": "text/html,application/xhtml+xml"},
+        "ROBOTSTXT_OBEY": False,  # RobotsSpider reads robots.txt itself, with the RFC 9309 rules for errors
+        "CONCURRENT_REQUESTS": settings.concurrency * max(1, len(settings.site_list)),
+        "CONCURRENT_REQUESTS_PER_DOMAIN": settings.concurrency,
+        "DOWNLOAD_DELAY": settings.request_delay_seconds,
+        "DOWNLOAD_DELAY_JITTER": 0,  # a Crawl-delay is a minimum: no random shortening
+        # REVIEW FIX: each worker used to pause on its own, so 4 workers ran 4 times faster than the
+        # site's Crawl-delay. A Scrapy download slot keeps one gap per site, however many run at once.
+        "DOWNLOAD_SLOTS": slots,
+        "DOWNLOAD_TIMEOUT": settings.timeout_seconds,
+        "DOWNLOAD_MAXSIZE": settings.max_page_bytes,
+        "DOWNLOAD_WARNSIZE": 0,
+        # Scrapy doesn't check HTTPS certificates unless told to. Without the check, anyone on the
+        # network path could put their own text into the search index.
+        "DOWNLOAD_VERIFY_CERTIFICATES": True,
+        # HTTP(S) only: a sitemap that lists file://, s3:// or ftp:// addresses gets an error, not a download.
+        "DOWNLOAD_HANDLERS": {"file": None, "s3": None, "ftp": None, "data": None},
+        "RETRY_TIMES": 1,  # one more try in the same run for timeouts, 429s and 5xx
+        "RETRY_GIVE_UP_LOG_LEVEL": "INFO",  # the report counts failed pages, and crawler/run.py logs each one
+        "METAREFRESH_ENABLED": False,  # pages are read as served; a <meta refresh> isn't followed
+        "URLLENGTH_LIMIT": 0,  # the sitemaps decide which addresses exist (long Arabic ones included)
+        "COOKIES_ENABLED": False,
+        "TELNETCONSOLE_ENABLED": False,
+        "REMOTE_CONTROL_ENABLED": False,  # Scrapy's control server: not wanted in a job
+        # REVIEW FIX: the job's one-hour limit could kill a slow crawl midway. The crawler now stops
+        # starting downloads after TIME_BUDGET_SECONDS and ends cleanly (0 = no limit).
+        "CLOSESPIDER_TIMEOUT": time_budget,
+        "DOWNLOADER_MIDDLEWARES": {"spiders.BackOffMiddleware": 555},  # sees answers before RetryMiddleware (550)
+        "ITEM_PIPELINES": {"spiders.PageSyncPipeline": 300},
+        "STATS_DUMP": False,
+    }
 
-    With `parser=None` there is no rules (everything is allowed), and if 'unreadable' is set, which allows nothing.
 
-    unreadable = True means the crawler couldn't read the site's robots.text - so it doesn't know the rules.    
+async def _run(spider_cls: type[scrapy.Spider], settings: dict[str, Any], hard_stop: float = 0.0, **kwargs: Any) -> dict[str, Any]:
+    """Run one Scrapy crawl to the end and return its stats (finish_reason, counters...).
+
+    With `hard_stop`, downloads still under way that many seconds after the start are dropped,
+    so the job always ends, with its report, well before the job's own timeout kills it.
     """
+    runner = AsyncCrawlerRunner(settings)
+    crawler = runner.create_crawler(spider_cls)
+    stopping: list[asyncio.Future[None]] = []
 
-    parser: Protego | None = None
-    unreadable: bool = False # robots.txt couldn't be read: nothing is allowed this run
+    def stop_now() -> None:
+        if crawler.engine is None or crawler.spider is None:
+            return
+        log.warning("downloads still running %.0f s after the time budget; dropping them", STOP_GRACE_SECONDS)
+        # Scrapy drops them without calling their errbacks: they count as not downloaded, and keep their files.
+        stopping.append(asyncio.ensure_future(crawler.engine.close_spider_async(reason="closespider_timeout", mode="fast")))
 
-    # Can crawler download this page
-    def can_fetch(self, user_agent: str, url: str) -> bool:
-        """
-        Return True if `user_agent` can fetch the `url`, otherwise return False
-        """
-
-        if self.unreadable:
-            # robots.txt couldn't be read: nothing is allowed
-            return False
-
-        elif self.parser is None or self.parser.can_fetch(url, user_agent):
-            # no robots.txt, or robots.txt allows this page
-            return True
-
-        else:
-            # robots.txt blocks this page
-            return False 
-
-    # How many seconds to wait between requests
-    def crawl_delay(self, user_agent: str) -> float | None:
-        """
-        Return the Crawl-delay robot.txt sets for `user_agent`, in seconds, or None.
-        If nothing is specified, return None.
-        """
-        if self.parser is None:
-            # no robots.txt: no Crawl-delay 
-            return None
-        
-        delay = self.parser.crawl_delay(user_agent)
-
-        if delay is None:
-            return None # robot.txt sets no Crawl-delay for us
-
-        else:
-            return float(delay)
+    timer = asyncio.get_running_loop().call_later(hard_stop, stop_now) if hard_stop else None
+    try:
+        await runner.crawl(crawler, **kwargs)
+    finally:
+        if timer is not None:
+            timer.cancel()
+        await asyncio.gather(*stopping, return_exceptions=True)
+    return crawler.stats.get_stats() if crawler.stats else {}
 
 
-
-    # Where are the sitemaps
-    def site_maps(self) -> list[str]:
-        """
-        Return the addresses on robot.txt "Sitemap": lines (am empty list if none).
-        """
-        
-        if self.parser is None:
-            return [] # no robot.txt: no Sitemap lines
-
-        else:
-            # Containing links to sitemaps specified
-            # list(): Protego gives an iterator, and an empty iterator still counts as True
-            return list(self.parser.sitemaps)    
+def _http_status(failure: Failure) -> int | None:
+    """Return the status of an answer Scrapy didn't pass to the callback (e.g. a 304), else None."""
+    return failure.value.response.status if failure.check(HttpError) else None
 
 
-MAX_ROBOTS_CHARS = 500_000 # RFX 9309 asks crawlers to read at least 500 Kib of robots.txt
+# --- 1. robots.txt -------------------------------------------------------------------------------
 
-def robots_from_response(status: int, text: str) -> RobotsRules:
-    """
-    
-    200: its rules.
-    A missing robots.txt (404 and the other 4xx answers): no rules, everything allowed.
-    A 429 or a 5xx unreadable: nothing allowed this run ( A failed download, such as a timeout, is unreadable too; the spider handles that case)
-    """
-
-    if status == 200:
-        return RobotsRules(Protego.parse(text[:MAX_ROBOTS_CHARS]))
-
-    # Missing robots
-    if 400<=status<500 and status != 429: # 429 used to allow everything
-        return RobotsRules()
-
-    return RobotsRules(unreadable=True)
-
-# --- robots.txt ------------------------------------------------------------------------------------------------------------------
 
 class RobotsSpider(scrapy.Spider):
-    """
-    Reads each site's robots.txt into 'found' ({site: RobotsRules}).
-    """
-    # Identifies the Spider. Each spider in a project needs its own name
+    """Reads each site's robots.txt into `found` ({site: RobotsRules})."""
+
     name = "robots"
-    
-    def __int__(self, sites: list[str], found: dict[str, RobotsRules], **kwargs: Any) -> None:
+
+    def __init__(self, sites: list[str], found: dict[str, RobotsRules], **kwargs: Any) -> None:
         super().__init__(**kwargs)
-        self.sites = sites  # list[str]: CRAWL_SITES addresses
-        self.found = found  # dict[str, RobotsRules]: filled in as answers arrive
-    
-    #allowed_domains = ["educationaboveall.org"]
-    #start_urls = ["https://www.educationaboveall.org"]
-    # Usually list[str] ~ url
-    #site: str = "https://www.educationaboveall.org/media-centre/news/crafting-futures-education-above-all-foundation-and-david-webb-partner-expand"
+        self.sites = sites
+        self.found = found
 
-
-
-    # Making request
-    # Must be asynchronous generator that yield requests for the spider to start crawling.
-    async def start(self) -> AsyncIterator[scrapy.Spider]:
-        """Yied one request for each site's robots.txt"""
+    async def start(self) -> AsyncIterator[scrapy.Request]:
         for site in self.sites:
             try:
-                # Send the request ~ request takes url and fallback
-                request = scrapy.Request(f"{site}/robots.txt", callback=self.parse_robots, # called with the answer
-                                         cb_kwargs={"site": site}, meta={"handle_httpstatus_list": ERROR_STATUSES} # 404, 503 ... also go to parse_robots
-                                         ,dont_filter=True)
-
-            except ValueError as exc: # CRAWL_SITES holds something that isn't an address
-                logger.warning(f"Not crawling {site}: {exc}")
+                request = scrapy.Request(
+                    f"{site}/robots.txt", callback=self.parse_robots, errback=self.robots_failed,
+                    cb_kwargs={"site": site}, meta={"handle_httpstatus_list": ERROR_STATUSES}, dont_filter=True,
+                )
+            except ValueError as exc:  # CRAWL_SITES holds something that isn't an address
+                log.warning("not crawling %r: %s", site, exc)
                 self.found[site] = RobotsRules(unreadable=True)
                 continue
-
-            # Yield out our scrapy request.
             yield request
 
-
-    # Make request to the URL and handle handle for each response downloaded. It parses the response (HTML), extract scraped data as dicts
-    # response object is when we get the response back from the website in HTML and send it to this method to parse it
-    async def parse_robots(self, response:Response, site:str):
-        """Turn the robots.txt answer into RobotsRules. robots.txt is plain text: no CSS selector """
-        if isinstance(response, TextResponse):
-            text = response.text
-            body = response.body
-            print("="*100)
-            print(body)
-            print("="*100)
-        else:
-            text = response.body.decode("utf-8", "replace")
-
+    def parse_robots(self, response: Response, site: str) -> None:
+        text = response.text if isinstance(response, TextResponse) else response.body.decode("utf-8", "replace")
         self.found[site] = robots_from_response(response.status, text)
-
         if self.found[site].unreadable:
-            logger.warning(f"robots.txt for {site} returned HTTP {response.status}; not crawling it")
+            log.warning("robots.txt for %s returned HTTP %d; not crawling it", site, response.status)
 
+    def robots_failed(self, failure: Failure) -> None:
+        site = failure.request.cb_kwargs["site"]
+        if (status := _http_status(failure)) is not None:  # e.g. a redirect that couldn't be followed
+            self.found[site] = robots_from_response(status, "")
+        else:
+            self.found[site] = RobotsRules(unreadable=True)
+        if self.found[site].unreadable:
+            log.warning("robots.txt unreachable for %s (%s); not crawling it", site, failure.getErrorMessage())
 
-        # # yield a dict - implement what information I want
-        # yield {
-        #     # go to site page with request (callback=self.parse_robots) and parse response with parse_robots method
-            
-        #     # Extract information
-        #     # ::tile return just string without the entire of HTML tags
-        #     "name": response.css("div.title-date-wrap h1 span::text").get(),
-        #     "date": response.css(".publish-date time::text").get(),
-        #     "url": response.url # we get the url of education above all
 
-        # }
-  
+async def run_robots_spider(settings: CrawlerSettings) -> dict[str, RobotsRules]:
+    """Return {site: its robots.txt rules} for every site in CRAWL_SITES."""
+    found: dict[str, RobotsRules] = {}
+    await _run(RobotsSpider, scrapy_settings(settings), sites=settings.site_list, found=found)
+    return {site: found.get(site, RobotsRules(unreadable=True)) for site in settings.site_list}
 
 
+# --- 2. sitemaps, then pages ---------------------------------------------------------------------
 
 
-USER_AGENT = "EAA-Website-Chatbot-Crawler/1.0"  # robots.txt rules are per user agent: use the real crawler's
-
-# full addresses, with https://, no "/" at the end
-SITES = [
-    "https://www.educationaboveall.org",    # Real site. Result: unreadable: False - Plus its sitemaps if it robots.txt list any
-    #"http://127.0.0.1:8000",                # our own rules
-    #"http://127.0.0.1:8001",                # no robots.txt (404) - everything allowed, delay None, sitemaps []
-    #"https://no-such-site.example",         # site can't be reached - unreadable = True
-    #"www.educationaboveall.org",            # not an address (no https://) - unreadable: True, plus a "Not crawling" warning
-    ]
-
-
-# The spider fills it {site: RobotsRules}
-found: dict[str, RobotsRules] = {}
-
-process = AsyncCrawlerProcess(settings={
-    "USER_AGENT": USER_AGENT,
-    "ROBOTSTXT_OBEY": False,
-    "DOWNLOAD_TIMEOUT": 20,
-    "RETRY_TIMES": 1,
-    "DOWNLOAD_VERIFY_CERTIFICATES": True,
-    "LOG_LEVEL": "WARNING"
-})
-
-
-process.crawl(RobotsSpider, sites = SITES, found = found)
-
-process.start()# runs the crawl; returns when it ends
-
-
-
-for site in SITES:
-    if site in found:
-        rules = found[site]
-
-    else:
-        rules = RobotsRules(unreadable=True) # no answer at all
-
-    print(site)
-    print("  unreadable:", rules.unreadable)  # bool
-    print("  can fetch /about:", rules.can_fetch(USER_AGENT, f"{site}/about"))  # bool
-    print("  can fetch /private/x:", rules.can_fetch(USER_AGENT, f"{site}/private/x"))  # bool
-    print("  crawl delay:", rules.crawl_delay(USER_AGENT))  # float | None
-    print("  sitemaps:", rules.site_maps())  # list[str]
-
-
-
-
-
-
-
-
-
-
-def _local(tag: str) -> str:
-    """
-    Return an XML tag name without its namespace. Example: "{http://...}loc" -> "loc".
-    """
-    return tag.rsplit("}",1)[-1]
-
-
-CHUNK_SIZE = 1024 * 1024 # int: 1 MB
-
-def _gunzip_limited(data: bytes, limit: int) -> bytes:
-    """
-    Return gzip 'data' decompressed, or raise ValueError if it grows past 'limit' bytes.
-
-    A tiny .gz file can expand to gigabyte (a "zip bomb"), so it is read in pieces.
-
-    io.BytesIO(data): GzipFile reads from a file, but data is bytes in memory. BytesIO wraps the bytes so the look like a file
-    """
-    out = bytearray()
-    compressed = io.BytesIO(data)
-
-    try: 
-        # GzipFile: unzips while you read; 'with' closes it at the end
-        with gzip.GzipFile(fileobj=compressed) as stream:
-            while True:
-                chunk = stream.read(CHUNK_SIZE) # bytes: up to 1 MB of unzipped datra
-
-                if not chunk:
-                    break   # b"" (empty): the whole file is unzipped
-
-
-                out += chunk
-
-
-                if len(out)> limit:
-                    raise ValueError(f"sitemap is over {limit} bytes once unzipped")
-
-    except EOFError as exc:
-        raise ValueError(f"gzip file is cut off: {exc}") from exc
-
-
-    return bytes(out)   # bytes: what parse_sitemap passes to the XML parser
-                
-
-
-
-
-
-
-# It turns one sitemap file into 2 lists: the pages, and the child sitemaps
-def parse_sitemap(data: bytes):
-    """
-    Parse one sitemap file; return (page entries, child sitemap URLs).
-
-    Handles both a <urlset> (pages) and <sitemapindex> (links to more sitemaps), and gzip-compressed files.
-    Raises ValueError if the XML is invalid or unsafe.
-
-    Data is bytes because a sitemap can be gzip_compressed(sitemap.xml.gz). That's binary data, and turning it into text would break it.
-    
-    
-    """
-
-    # If the data starts with b"\x1f\x8b" (the signature of a zip file), it unzips it with _gunzip_limited
-    if data[:2] == b"\x1f\x8b":
-        data = _gunzip_limited(data, MAX_SITEMAP_BYTES)
-
-    try:
-        # It prses the XML with defusedxml, which refuses XML bombs. Bad XML raises value error
-        root = ElementTree.fromstring(data)
-
-    except Exception as exc: # ParseError and defusedxml's security errors
-        raise ValueError(f"invalid sitemap XML: {exc}") from exc
-
-
-    pages: list[SitemapEntry] = []
-    childern: list[str] = []
-
-
-    # It checks the root tags. <urlset> list pages, and <sitemapindex> lists more sitemap files.
-    kind = _local(root.tag)
-
-    for item in root:
-        values = {_local(child.tag): (child.text or "").strip() for child in item}
-
-        loc = values.get("loc")
-        if not loc:
-            continue
-
-        if kind == "sitemapindex":
-            childern.append(loc)
-
-        elif kind == "urlset":
-            pages.append(SitemapEntry(url=loc, lastmod=values.get("lastmod") or None))
-
-    # It returns both lists
-    return pages, childern
-
-
-
-
-
-
-# --- sitemaps, then pages ------------------------------------
-
-
-@dataclass(frozen=True)
-class SitemapEntry:
-    """One page listed in a sitemap."""
-    url: str
-    lastmod: str | None = None # check how is written in the sitemap
-
-
-@dataclass
-class SitemapReader:
-    max_entries: int = 100_000 # protects memory; MAX_PAGES is applied later, after filtering
-    max_files: int = 200 #
-    entries: list[SitemapEntry] = field(default_factory=list)
-    errors: list[str] = field(default_factory=list) # e.g "https://x.org/sitemap.xml: HTTP 503"
-    truncated: bool = False # more pages or sitemap files than the limits: the list is incomplete
-    pending: int = 0    # sitemap files asked for and not answered yet
-    _files: set[str] = field(default_factory=set)
-    _pages: set[str] = field(default_factory=set)
-
-
-    def want(self, url: str) -> bool:
-        """Return True, and count it as pending, if sitemap file 'url' should be fetched."""
-        if url in self._files:
-            return False
-
-        if len(self._files) >= self.max_files:
-            self.truncated = True
-            return False
-
-        self._files.add(url)
-        self.pending += 1
-        return True
-
-
-    def read(self, url: str, status: int, body: bytes) -> list[str]:
-        """
-        Record one sitemap answer; return the child sitemap files to fetch next.
-
-        - url(str): which sitemap file this answer belongs to.
-        - status(int): the HTTP code. Anyhting other than 200 is recorded in errors.
-        - body(bytes): the file exactly as the server sent it (Scrapy response.body)
-        """
-
-        self.pending -=1
-        if status != 200:
-            self.errors.append(f"{url}: HTTP {status}")
-            return []
-
-
-
-
-
-@dataclass
-class CrawlJob:
-    """
-    What the spider needs for one run, and what it finds out (shared with crawler/spiders.py)
-    """
-    #settings: CrawlerSettings
-    robots: dict[str, RobotsRules] # host -> its robots.txt rules
-    sitemap_urls: list[str] # where reading the sitemaps starts
-    reader: SitemapReader = field(default_factory=SitemapReader) # the sitemap file read so far
-    
-
-
-
-
-
-# Inheriting the methods from Spider (Inheritance happens here)
 class SiteSpider(scrapy.Spider):
-    """
-    Reads the sitemaps, then download the pages; yields one FetchResult per page.
-    
-    Method 1: start()   -   A request for each sitemap file
-    Method 2: parse_sitemap()   -   A Request for each child sitemap (from a sitemap index), then, once every sitemap is read, a Request for each page (from _page_requests())
-    Method 3: parse_page()  -   one FetchResult per page, which goes to the pipeline that saves it   
-    """
+    """Reads the sitemaps, then downloads the pages that are due; yields one FetchResult per page."""
 
     name = "site"
 
-    # **kwargs ~ collect every extra keywords argument into dict. Our initializer takes only job 
     def __init__(self, job: CrawlJob, **kwargs: Any) -> None:
-        super().__init__(**kwargs) # Inherit methods from parent class + the extras
-        # job is CrawlJob - run.py creates it and passes job=job when it starts crawl. It reads the inputs from it (settings, robots rules, sitemap URLs) and write the results into it (entries, planned, handled)
-        # So after crawl run.py sees everything the spider wrote (it is a same object, not a copy)
+        super().__init__(**kwargs)
         self.job = job
-
-
-
 
     async def start(self) -> AsyncIterator[scrapy.Request]:
         reader = self.job.reader
-
         for request in self._sitemap_requests([url for url in self.job.sitemap_urls if reader.want(url)]):
             yield request
+        if reader.done:  # nothing to read (every site blocked, or no valid address): plan with what there is
+            for request in self._page_requests():
+                yield request
 
-
-    # Iterable: Anything I can loop over, like list, tuple, str, dict or set. When I need to loop more than once
-    # Iterator or generator: The object does the looping. when items arrive one at a time, or there are too many to hold in memory, and one pass is enough.
     def _sitemap_requests(self, urls: Iterable[str]) -> Iterator[scrapy.Request]:
-        """
-        Yield a request for each sitemap file in `urls` (already counted by reader.want).
-
-        _sitemap_requests
-            - urls are sitemap files (e.g. https://site/sitemap.xml), not sites or pages
-            - Each yield gives on scrapy.Request: an order to "download this sitemap file then call parse_sitemap. It is not the page list.
-            - It goes to Scrapy. start() passes each request on, and Scrapy downloads it.
-        """
+        """Yield a request for each sitemap file in `urls` (already counted by reader.want)."""
         for url in urls:
             try:
                 request = scrapy.Request(
-                    url, 
-                    callback= self.parse_sitemap,
-                    priority= 1_000_000,
-                    cb_kwargs={"sitemap", url},
-                    dont_filter= True,
-                    meta={"handle_httpstatus_list": ERROR_STATUSES},
+                    url, callback=self.parse_sitemap, errback=self.sitemap_failed, priority=SITEMAP_PRIORITY,
+                    cb_kwargs={"sitemap": url}, dont_filter=True,
+                    meta={"handle_httpstatus_list": ERROR_STATUSES, "download_maxsize": MAX_SITEMAP_BYTES},
                 )
-
-            except ValueError as exc:
-                self.job.reader.failed(url, f"Not a valid address ({exc})")
+            except ValueError as exc:  # e.g. a relative or garbled <loc> in a sitemap index
+                self.job.reader.failed(url, f"not a valid address ({exc})")
                 continue
-
             yield request
-
 
     def parse_sitemap(self, response: Response, sitemap: str) -> Iterator[scrapy.Request]:
-        for request in self._sitemap_requests(self.job.reader.read(sitemap, response.status, response.body)):
-            yield request
+        yield from self._sitemap_requests(self.job.reader.read(sitemap, response.status, response.body))
+        if self.job.reader.done:
+            yield from self._page_requests()
+
+    def sitemap_failed(self, failure: Failure) -> Iterator[scrapy.Request]:
+        sitemap = failure.request.cb_kwargs["sitemap"]
+        status = _http_status(failure)
+        self.job.reader.failed(sitemap, f"HTTP {status}" if status is not None else failure.getErrorMessage())
+        if self.job.reader.done:
+            yield from self._page_requests()
+
+    def _page_requests(self) -> Iterator[scrapy.Request]:
+        """Decide which listed pages are due (crawler/run.py); yield their requests, most important first."""
+        job, report, settings = self.job, self.job.report, self.job.settings
+        report.sitemap_pages, report.sitemap_errors = len(job.reader.entries), list(job.reader.errors)
+        entries = select_urls(job.reader.entries, settings, job.robots)
+        # REVIEW FIX: MAX_PAGES used to cut the raw sitemap list, before robots.txt and the path
+        # rules, so pages that were filtered out anyway used up the limit.
+        report.sitemap_truncated = job.reader.truncated or len(entries) > settings.max_pages
+        job.entries = entries[: settings.max_pages]
+        report.queued = len(job.entries)
+        job.planned, report.skipped_unchanged = plan_fetches(job.entries, job.existing, time.time(), settings.refetch_after_days)
+        job.sync.lastmods = {blob_name_for(e.url): lastmod_time(e.lastmod) for e in job.entries}
+        job.pages_planned = True
+        log.info(
+            "downloading %d of %d listed pages (%d unchanged since the last read)",
+            len(job.planned), report.queued, report.skipped_unchanged,
+        )
+        for rank, url in enumerate(job.planned):
+            yield scrapy.Request(
+                url, callback=self.parse_page, errback=self.page_failed, priority=len(job.planned) - rank,
+                cb_kwargs={"url": url}, meta={"handle_httpstatus_list": ERROR_STATUSES}, dont_filter=True,
+            )
+
+    async def parse_page(self, response: Response, url: str) -> AsyncIterator[FetchResult]:
+        fetched_at = time.time() - float(response.meta.get("download_latency", 0.0))
+        content_type = response.headers.get(b"Content-Type", b"").decode("latin-1")
+        status, detail = classify_answer(response.status, response.url, content_type, self.job.settings.allowed_hosts)
+        if status is None and isinstance(response, TextResponse):
+            result = await read_page(url, response.text, fetched_at, self.job.settings)
+        else:
+            result = FetchResult(url, status or "not_html", detail=detail or content_type, fetched_at=fetched_at)
+        self.job.handled.add(url)
+        yield result
+
+    def page_failed(self, failure: Failure) -> Iterator[FetchResult]:
+        """A download that failed (timeout, refused, too large) or an answer Scrapy didn't pass on (e.g. a 304)."""
+        url = failure.request.cb_kwargs["url"]
+        if (status := _http_status(failure)) is not None:
+            response = failure.value.response
+            content_type = response.headers.get(b"Content-Type", b"").decode("latin-1")
+            outcome, detail = classify_answer(status, response.url, content_type, self.job.settings.allowed_hosts)
+            result = FetchResult(url, outcome or "failed", detail=detail or f"HTTP {status}", fetched_at=time.time())
+        else:
+            result = FetchResult(url, "failed", detail=f"{failure.type.__name__}: {failure.getErrorMessage()}", fetched_at=time.time())
+        self.job.handled.add(url)
+        yield result
 
 
+async def run_site_spider(job: CrawlJob, gaps: dict[str, float], time_budget: float) -> str:
+    """Run SiteSpider for `job`; return why it stopped ("finished", or "closespider_timeout")."""
+    stats = await _run(SiteSpider, scrapy_settings(job.settings, gaps, time_budget), hard_stop=time_budget + STOP_GRACE_SECONDS, job=job)
+    if errors := sorted(key for key in stats if key.startswith("spider_exceptions/")):
+        job.crashes.append("Scrapy reported " + ", ".join(errors))  # an exception in one of our callbacks
+    return str(stats.get("finish_reason", ""))
 
-    
 
-   
+# --- Scrapy components ---------------------------------------------------------------------------
 
 
-    
+class BackOffMiddleware:
+    """After a 429 or 503, holds that site back for its Retry-After (5 minutes at most), then lets
+    it go at its usual gap. Scrapy's RetryMiddleware then tries the page once more.
+
+    Scrapy retries a 429 but doesn't wait for its Retry-After; this adds the wait.
+    """
+
+    def __init__(self, crawler: Crawler) -> None:
+        self.crawler = crawler
+        self.usual: dict[str, float] = {}  # slot key -> its gap before the first pause
+        self.until: dict[str, float] = {}  # slot key -> when its current pause ends (loop time)
+        self.timers: list[asyncio.TimerHandle] = []
+        crawler.signals.connect(self.spider_closed, signal=signals.spider_closed)
+
+    @classmethod
+    def from_crawler(cls, crawler: Crawler) -> BackOffMiddleware:
+        return cls(crawler)
+
+    def process_response(self, request: scrapy.Request, response: Response) -> Response:
+        if response.status in (429, 503):
+            self.pause(request, retry_after_seconds(response.headers.get(b"Retry-After", b"").decode("latin-1")))
+        return response
+
+    def pause(self, request: scrapy.Request, seconds: float) -> None:
+        """Make the next request to `request`'s site wait `seconds` from now (the gap AutoThrottle adjusts)."""
+        downloader = self.crawler.engine.downloader if self.crawler.engine else None
+        if downloader is None or seconds <= 0:
+            return
+        key = downloader.get_slot_key(request)
+        slot = downloader.slots.get(key)
+        if slot is None:
+            return
+        loop = asyncio.get_running_loop()
+        self.usual.setdefault(key, slot.delay)
+        self.until[key] = max(self.until.get(key, 0.0), loop.time() + seconds)
+        slot.delay = max(slot.delay, seconds)
+        slot.lastseen = max(slot.lastseen, time.monotonic())  # Scrapy counts the gap from the last request sent
+        self.timers.append(loop.call_later(seconds, self._end_pause, key))
+
+    def _end_pause(self, key: str) -> None:
+        downloader = self.crawler.engine.downloader if self.crawler.engine else None
+        if downloader is None or asyncio.get_running_loop().time() < self.until.get(key, 0.0):
+            return  # a later pause is still running; its own timer ends it
+        if (slot := downloader.slots.get(key)) is not None:
+            slot.delay = self.usual.pop(key, slot.delay)
+
+    def spider_closed(self) -> None:
+        for timer in self.timers:
+            timer.cancel()
+
+
+class PageSyncPipeline:
+    """Hands each FetchResult to the run's PageSync, which saves, marks or counts it (crawler/run.py)."""
+
+    def __init__(self, crawler: Crawler) -> None:
+        self.crawler = crawler
+
+    @classmethod
+    def from_crawler(cls, crawler: Crawler) -> PageSyncPipeline:
+        return cls(crawler)
+
+    async def process_item(self, item: FetchResult) -> FetchResult:
+        job: CrawlJob = self.crawler.spider.job
+        try:
+            await job.sync.handle(item)
+        except Exception as exc:
+            log.exception("handling %s failed", item.url)
+            job.crashes.append(f"{type(exc).__name__}: {exc}")
+        return item
