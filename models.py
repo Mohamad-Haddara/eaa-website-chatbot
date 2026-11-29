@@ -23,6 +23,11 @@ from dataclasses import dataclass, field
 Lang = Literal['en', 'ar']
 SourceType = Literal["web", "pdf"]
 
+
+
+# It is a shape of one earlier message - that the widget sends back with each new question.
+# 1. The widget keeps the history in the browser tab session storage. It stays when the visitor moves to another page and is gone when they close the tab.
+# 2. Each request carries it. The widget sends the new question plus the earlier messages, and each item in history is one ChatTurn
 class ChatTurn(BaseModel):
     """
     One earlier message of the conversation, sent back by the widget.
@@ -37,9 +42,21 @@ class ChatRequest(BaseModel):
     Body of POST /api/chat
 
     Example: {"question": "What does EAA do?", "history": []}
+
+    question: 'xyz?'
+    history: [
+            {'role': 'user', 'content': 'What is Educate A Child?'},
+            {'role': 'assistant', 'content': 'Educate A Chils is a programme of EAA that ... '}
+    ]
+
+    3. The server use it for that one request, then forgets it:
+        * clean_history() -> return list[ChatTurn]: the last 6 turns, each cut to 1,500 chars, with old [1] citation markers removed.
+        * build_rewrite_messages() -> uses the history to turn a follow-up
+        * build_answer_messages()  -> puts the earlier turns before the new question, so the model knows what 'its' means
     """
     question: str = Field(min_length=1, max_length=2000) # Adding some constraints. The real limit is the MAX_QUESTION_CHARS
-    history: list[ChatTurn] = Field(default_factory=list, max_length=20)
+    history: list[ChatTurn] = Field(default_factory=list, max_length=20) # list of ChatTurn up to 20
+    lang: Lang | None   # the page language; used only when the question has no letters - en, ar or None
 
 
 

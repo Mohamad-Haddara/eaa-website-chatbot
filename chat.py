@@ -35,6 +35,7 @@ from dataclasses import dataclass, field
 from collections.abc import AsyncIterator
 from models import ChatRequest, Lang, TokenUsage, ChatTurn
 from sse import sse_event
+from prompts import build_rewrite_messages
 
 
 logger = logging.getLogger("eaa_chat.chat")
@@ -76,7 +77,7 @@ class ChatService:
     def __init__(self, llm: ChatModel):
         self.llm = llm # points to the abstract protocol. Note: I can swap it easily
 
-
+    rewrite_follow_up = True
     async def search_query(self, question: str, history: list[ChatTurn]) -> tuple[str, bool]:
         """
         Return (query, rewritten): the text to search for, and whether the model rewrote it.
@@ -87,10 +88,24 @@ class ChatService:
 
         It decide what text gets sent to Azure AI Search.
 
+        Rewrite the query only for follow-up question, and only for the search.
+
+        What is Educate A Child? (first question) -> rewritten = False
+        How do I apply? (follow-up) -> How do I apply to Educate A child (written by the model) -> rewritten = True
+
+        The visitor never sees the rewritten query.
+
+        The rewrite helps the search find the right pages.
        
         """
+        # The rewrite only happens when history is filled and the rewrite setting is True. If one of them is failed, the function returns early with no rewrite.
+        if not history or not self.rewrite_follow_up:
+            return question, False
 
-        pass
+        try:
+            text = await asyncio
+
+        
         
 
     # consumes chat_stream and return tokens to the caller

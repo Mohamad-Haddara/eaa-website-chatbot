@@ -8,8 +8,11 @@ so they cost nothing and can never be made up by the model.
 
 
 import re
-from models import Lang
-from models import ChatTurn
+import unicodedata
+from datetime import date
+
+# import citation
+from models import ChatTurn, Lang
 
 
 Message = dict[str, str] # one chat message: {"role": "system" | "user" | "assistant", "content": "..."}
@@ -32,6 +35,7 @@ def detect_language(text: str, fallback: Lang = "en") -> Lang:
     Example: detect_language("Tell me about EAA?") -> "en"
     
     """
+
     arabic = len(_ARABIC_LETTER.findall(text))
     latin = len(_LATIN_LETTER.findall(text))
     if arabic == 0 and latin == 0:
@@ -46,9 +50,150 @@ def detect_language(text: str, fallback: Lang = "en") -> Lang:
 # Fixed replies (No cost)
 # -----------------------------------------------------------------------------
 
+def not_found_reply(lang: Lang, org: str, org_ar: str) -> str:
+    """
+    Return the "I couldn't find that" reply.
+    """
+    if lang == "ar":
+        return (
+            f"لم أجد إجابة عن ذلك في موقع {org_ar} أو وثائقها. "
+            "جرّب طرح السؤال بطريقة أخرى، أو تواصل مع الفريق عبر صفحة «اتصل بنا» في الموقع."
+        )
 
 
-    
+    return (f"I couldn't find that in {org}'s website or documents. Try asking in a different way,"
+            "or contact the team through the Contact page on the website")
+
+
+
+ERRORS: dict[str, dict[Lang, str]] = {
+    "server_error": {
+        "en": "Sorry, something went wrong on our side. Please try again in a moment.",
+        "ar": "عذرًا، حدث خطأ من جهتنا. يُرجى المحاولة مرة أخرى بعد قليل.",
+    },
+    "rate_limited": {
+        "en": "You've sent a lot of questions in a short time. Please wait a minute and try again.",
+        "ar": "لقد أرسلت أسئلة كثيرة في وقت قصير. يُرجى الانتظار دقيقة ثم المحاولة مرة أخرى.",
+    },
+    "daily_limit": {
+        "en": "The assistant has reached its limit for today. Please try again tomorrow.",
+        "ar": "وصل المساعد إلى حدّه اليومي. يُرجى المحاولة غدًا.",
+    },
+    "busy": {
+        "en": "The assistant is busy right now. Please try again in a moment.",
+        "ar": "المساعد مشغول حاليًا. يُرجى المحاولة مرة أخرى بعد قليل.",
+    },
+    "visitor_daily_limit": {
+        "en": "You've reached today's limit of questions. Please come back tomorrow.",
+        "ar": "لقد وصلت إلى الحد اليومي من الأسئلة. يُرجى العودة غدًا.",
+    },
+    "empty_question": {
+        "en": "Please type a question.",
+        "ar": "يُرجى كتابة سؤال.",
+    },
+    "bad_request": {
+        "en": "Sorry, that request wasn't valid. Please reload the page and try again.",
+        "ar": "عذرًا، الطلب غير صالح. يُرجى إعادة تحميل الصفحة والمحاولة مرة أخرى.",
+    },
+    "file_not_found": {
+        "en": "That file isn't available.",
+        "ar": "هذا الملف غير متاح.",
+    },
+    "not_found": {
+        "en": "That address doesn't exist.",
+        "ar": "هذا العنوان غير موجود.",
+    },
+    "too_large": {
+        "en": "That request is too large.",
+        "ar": "حجم الطلب كبير جدًا.",
+    },
+    "too_long": {
+        "en": "Please shorten your question to {n} characters or fewer.",
+        "ar": "يُرجى اختصار سؤالك إلى {n} حرفًا أو أقل.",
+    },
+    "content_filter": {
+        "en": "Sorry, I can't help with that request.",
+        "ar": "عذرًا، لا يمكنني المساعدة في هذا الطلب.",
+    },
+    "empty_answer": {
+        "en": "Sorry, I couldn't put an answer together. Please try asking in a different way.",
+        "ar": "عذرًا، لم أتمكن من صياغة إجابة. جرّب طرح السؤال بطريقة أخرى.",
+    },
+    "forbidden_origin": {
+        "en": "This website is not allowed to use the assistant.",
+        "ar": "هذا الموقع غير مسموح له باستخدام المساعد.",
+    },
+}
+
+
+
+
+
+def error_text(code: str, lang: Lang, **values: object) -> str:
+    """
+    Return the visitor-facing text for an error code, in 'lang'.
+
+    Example: error_text("too_long", "en", n=500) -> Please shorten you question to 500 ...
+    """
+
+    template = ERRORS.get(code, ERRORS["server_error"])[lang]
+    return template.format(**values) if values else template
+
+
+
+
+def _normalize(text: str) -> str:
+    """Return `text` lower-cased, without punctuation, emoji or Arabic short vowels.
+
+    Arabic alef forms (أ إ آ) become ا. Used only to match greetings.
+    Example: "Hello!! 👋" -> "hello";  "شكراً" -> "شكرا"
+    """
+    text = _ARABIC_MARKS.sub("", text.lower())
+    text = re.sub("[إأآ]", "ا", text)
+    kept = [ch if (unicodedata.category(ch)[0] in "LN" or ch.isspace()) else " " for ch in text]
+    return re.sub(r"\s+", " ", "".join(kept)).strip()
+
+
+
+_GREETINGS = {
+    "hi", "hello", "hey", "hiya", "hi there", "hello there", "good morning", "good afternoon",
+    "good evening", "salam", "salaam", "assalamu alaikum", "salam alaikum", "as salamu alaykum",
+    "مرحبا", "اهلا", "اهلا وسهلا", "هلا", "السلام عليكم", "السلام عليكم ورحمة الله",
+    "السلام عليكم ورحمة الله وبركاته", "صباح الخير", "مساء الخير",
+}
+_THANKS = {
+    "thanks", "thank you", "thanks a lot", "thank you very much", "many thanks", "thx", "ty",
+    "ok thanks", "ok thank you", "great thanks", "perfect thanks",
+    "شكرا", "شكرا لك", "شكرا جزيلا", "مشكور", "يعطيك العافيه", "جزاك الله خيرا",
+}
+_HELP = {
+    "help", "who are you", "what can you do", "what are you", "مساعده", "من انت", "ماذا تستطيع ان تفعل",
+}
+
+
+
+def small_talk_reply(question: str, lang: Lang, org: str, org_ar: str) -> str | None:
+    """Return a fixed reply for a greeting, a thank-you or "what can you do"; otherwise None.
+
+    Only short messages that match a known phrase get a reply, so real questions
+    such as "hello, what is EAC?" still go to search.
+    """
+    text = _normalize(question)
+    if text in _THANKS:
+        if lang == "ar":
+            return "على الرحب والسعة! هل هناك شيء آخر تودّ معرفته؟"
+        return "You're welcome! Is there anything else you'd like to know?"
+    if text in _GREETINGS or text in _HELP:
+        if lang == "ar":
+            return f"مرحبًا! يمكنني الإجابة عن أسئلتك حول {org_ar}: برامجها ومشاريعها ومنشوراتها. ماذا تودّ أن تعرف؟"
+        return (
+            f"Hello! I can answer questions about {org}: its programmes, projects and "
+            "publications. What would you like to know?"
+        )
+
+
+
+
 # -----------------------------------------------------------------------------
 # Prompt for the chat model
 # -----------------------------------------------------------------------------
@@ -104,7 +249,8 @@ def format_sources() -> str:
 
     pass
 
-
+def build_answer_message():
+    pass
 
 def build_rewrite_messages(question: str, history: list[ChatTurn], org: str) -> list[Message]:
     """
