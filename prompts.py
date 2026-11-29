@@ -10,10 +10,11 @@ so they cost nothing and can never be made up by the model.
 import re
 import unicodedata
 from datetime import date
+from pprint import pprint
 
 # import citation
 from models import ChatTurn, Lang
-
+from citations import strip_citations
 
 Message = dict[str, str] # one chat message: {"role": "system" | "user" | "assistant", "content": "..."}
 
@@ -226,10 +227,62 @@ If the last message is already a standalone question, return it unchanged.
 
 
 _LANGUAGE_NAMES: dict[Lang, str] = {"en": "English", "ar": "Arabic (Modern standard Arabic)"}
+turns = [
+    ChatTurn(role="user", content="What is EAC?"),
+    ChatTurn(role="assistant", content="EAC is an EAA programme [1]. It started in 2012 [2]."),
+    ChatTurn(role="user", content="  Where does it work?  "),
+    ChatTurn(role="assistant", content="It works with partners [1]."),
+]
+
+def clean_history(turns: list[ChatTurn], max_messages: int, max_chars: int = 1500) -> list[ChatTurn]:
+    """
+    Return the last `max_messages` turns, trimmed, with old [n] markers removed.
+
+    Empty turns are dropped. Each turn is cut to `max_chars` characters to bound the prompt.
+    """
+
+    # limit of 0 or less means -> Use no history at all
+    if max_messages <= 0: 
+        return []
+   
+    
+    # keep only the most recent turns
+    recent_turns: list[ChatTurn] = turns[-max_messages:]
+    
+    cleaned: list[ChatTurn] = []
+    for turn in recent_turns:
+        # clean the text for the assistant reply
+        if turn.role == "assistant":      
+     
+            # Old answers contains markers such as [1]. strip_citations() returns the text without citations
+            text: str = strip_citations(turn.content)
+            
+
+        else:
+            # Visitor messages remove spaced and new lines at the start and end
+            text = turn.content.strip()
+            
 
 
-def _clean_history():
-    pass
+        # Skip the turns that are empty after cleaning
+        if text == "":
+            continue # go to the next turn
+
+
+        # keep the most `max_chars` characters, so old messages can't make the prompt huge
+        short_text: str = text[:max_chars]
+
+
+        # Add a new ChatTurn with the cleaned text. The original is not changes
+        cleaned.append(ChatTurn(role=turn.role, content=short_text))
+
+
+
+    return cleaned
+
+
+    
+        
 
 
 def format_sources() -> str:
@@ -267,3 +320,7 @@ def build_rewrite_messages(question: str, history: list[ChatTurn], org: str) -> 
         {"role": "system", "content": REWRITE_SYSTEM_PROMPT.format(org = org)},
         {"role": "user", "content": user}
     ]
+
+
+if __name__ == "__main__":
+    clean_history(turns, max_messages=3)

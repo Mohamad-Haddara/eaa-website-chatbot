@@ -8,6 +8,11 @@ Data shapes shared by the API
 - Use optional fields and field constraints in our model
 - Work with JSON data validation methods
 
+
+Pydantic vs dataclass
+    - ChatRequest comes from the browser - so it requires a validation
+    - Passage, SourceDoc, and TokenUsage - are built by our own code
+
 Data Models:
 
 - ChatRequest - ChatTurn: What the widget sends to POST /api/chat (validated by Pydantic)
@@ -60,14 +65,15 @@ class ChatRequest(BaseModel):
 
 
 
-
+# Turn one AI search result (a dict) into a Passage. Frozen = True ~ because it never changes after that.
 @dataclass(frozen=True)
 class Passage:
     """One chunk returned by Azure AI Search."""
     chunk_id: str # index key, for example "a1b2c3_pages_4"
     parent_id: str # key of the whole web page or PDF the chunk came from
     title: str  # page title, or the PDF file name
-    Source_type: SourceType # "web" when a chunk has a page URL, otherwise "PDF"
+    text: str   # the chunk text (about 2,000 characters)
+    source_type: SourceType # "web" when a chunk has a page URL, otherwise "pdf"
     url: str | None    #  web page URL, None for PDFs
     blob_url: str | None # PDF blob URL, None for web pages
     score: float | None     # semantic ranker score from 0 to 4; None if the ranker was unavailable 
@@ -81,7 +87,7 @@ class SourceDoc:
     n: int # citation number, starting at 1
     title: str
     source_type: SourceType
-    url: str | None # Link shown to the visitor; Nohne when therte is notthing to link to
+    url: str | None # Link shown to the visitor; None when therte is notthing to link to
     passages: list[Passage] = field(default_factory=list)
 
     def to_event(self) -> dict[str, object]:
@@ -95,6 +101,8 @@ class SourceDoc:
         return {"n": self.n, "title": self.title, "type": self.source_type, "url": self.url}
 
 
+
+# Hold the tokjen count for one answer. stream() fills it in when the stream ends, which why it is not frozen, and the counts go into the chat_completed log for cost tracking
 @dataclass
 class TokenUsage:
     """
@@ -103,6 +111,6 @@ class TokenUsage:
     prompt_tokens: int = 0
     completion_tokens: int = 0  # includes reasoning tokens on reasoning model
     reasoning_tokens: int = 0
-    finish_reason: str | None = None # "stop", "length" or "content filter"
+    finish_reason: str | None = None # "stop", "length" or "content_filter"
 
 
