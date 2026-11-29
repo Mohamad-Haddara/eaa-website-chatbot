@@ -8,6 +8,11 @@ Data shapes shared by the API
 - Use optional fields and field constraints in our model
 - Work with JSON data validation methods
 
+
+Pydantic vs dataclass
+    - ChatRequest comes from the browser - so it requires a validation
+    - Passage, SourceDoc, and TokenUsage - are built by our own code
+
 Data Models:
 
 - ChatRequest - ChatTurn: What the widget sends to POST /api/chat (validated by Pydantic)
@@ -17,10 +22,17 @@ Data Models:
 from pydantic import BaseModel, Field, ValidationError
 from typing import Literal
 import json 
+from dataclasses import dataclass, field
 
 
 Lang = Literal['en', 'ar']
+SourceType = Literal["web", "pdf"]
 
+
+
+# It is a shape of one earlier message - that the widget sends back with each new question.
+# 1. The widget keeps the history in the browser tab session storage. It stays when the visitor moves to another page and is gone when they close the tab.
+# 2. Each request carries it. The widget sends the new question plus the earlier messages, and each item in history is one ChatTurn
 class ChatTurn(BaseModel):
     """
     One earlier message of the conversation, sent back by the widget.
@@ -35,190 +47,70 @@ class ChatRequest(BaseModel):
     Body of POST /api/chat
 
     Example: {"question": "What does EAA do?", "history": []}
+
+    question: 'xyz?'
+    history: [
+            {'role': 'user', 'content': 'What is Educate A Child?'},
+            {'role': 'assistant', 'content': 'Educate A Chils is a programme of EAA that ... '}
+    ]
+
+    3. The server use it for that one request, then forgets it:
+        * clean_history() -> return list[ChatTurn]: the last 6 turns, each cut to 1,500 chars, with old [1] citation markers removed.
+        * build_rewrite_messages() -> uses the history to turn a follow-up
+        * build_answer_messages()  -> puts the earlier turns before the new question, so the model knows what 'its' means
     """
     question: str = Field(min_length=1, max_length=2000) # Adding some constraints. The real limit is the MAX_QUESTION_CHARS
-    history: list[ChatTurn] = Field(default_factory=list, max_length=20)
+    history: list[ChatTurn] = Field(default_factory=list, max_length=20) # list of ChatTurn up to 20
+    lang: Lang | None   # the page language; used only when the question has no letters - en, ar or None
 
 
 
-
-# -------------------- Testing & Validation --------------------
-
-# Create model instance
-user_input = ChatRequest(
-    question="What does EAA do",
-    history=[]
-)
-
-print(user_input)
-print(type(user_input))
-
-
-# Define a function for error handling and try different inputs
-def validate_user_input(input_data):
-    try:
-        # Create a ChatRequest model instance from user input data
-        user_input = ChatRequest(**input_data) # unpacking dict into model
-        print(f"✅ Valid user input created:")
-        print(f"{user_input.model_dump_json(indent=2)}") # serializes a pydantic model directly into a JSON-encoded string. It converts our model data into a JSON string
-        print(type(user_input.model_dump_json(indent=2)))
-        return user_input
-
-    except ValidationError as e:
-        # Capture and display validation errors in a readable format
-        print(f"❌ Validation error occurred:")
-        for error in e.errors():
-            print(f"- {error['loc'][0]}: {error['msg']}")
-
-        return None
-
-input_data = {
-    "question": "What does EAA do", 
-    "history": []
-}
-
-user_input = validate_user_input(input_data)
-print(type(user_input))
-
-
-# Trying with JSON data as input
-
-# Define user input as JSON data
-json_data = '''
-{
-    "question":"What does EAA do?",
-    "history":[]
-}
-
-
-'''
-
-# Parse the JSON string into a Python dictionary
-input_data = json.loads(json_data)
-print("Parsed JSON:", input_data)
-print(type(input_data))
-
-# We can know validate user input after parsing the JSON ~ deserialize
-valid_user_input = validate_user_input(input_data)
-print(f"Valid user input: {valid_user_input}")
-
-# Best approach to parse JSON and validate user input in one step using model_validate_json method
-user_input = ChatRequest.model_validate_json(json_data)
-print(user_input.model_dump_json(indent=2))
-
-
-# -------------------- Validation LLM responses --------------------
-# Using Pydantic Models for Structured LLM Output
-# Passing Pydantic model directly in our API call to an LLMs providers. This will get us more reliable and strucutre response
-# Use Pydantic to get structure that we want in response
-from pydantic import BaseModel, Field, EmailStr
-from typing import Optional, List, Literal
-from openai import OpenAI
-import anthropic
-from datetime import date
-from dotenv import load_dotenv
+# Turn one AI search result (a dict) into a Passage. Frozen = True ~ because it never changes after that.
+@dataclass(frozen=True)
+class Passage:
+    """One chunk returned by Azure AI Search."""
+    chunk_id: str # index key, for example "a1b2c3_pages_4"
+    parent_id: str # key of the whole web page or PDF the chunk came from
+    title: str  # page title, or the PDF file name
+    text: str   # the chunk text (about 2,000 characters)
+    source_type: SourceType # "web" when a chunk has a page URL, otherwise "pdf"
+    url: str | None    #  web page URL, None for PDFs
+    blob_url: str | None # PDF blob URL, None for web pages
+    score: float | None     # semantic ranker score from 0 to 4; None if the ranker was unavailable 
 
 
 
-# Define our Pydantic models for user input and LLM output
+@dataclass
+class SourceDoc:
+    """One web page or PDF that the answer may cite as [n]"""
 
-# Define the UserInput model
-class UserInput(BaseModel):
-    name: str
-    email: EmailStr
-    query: str
-    order_id: Optional[int] = Field(
-        None,
-        description="5-digit order number (cannot start with 0)",
-        ge=10000,
-        le=99999
-    )
+    n: int # citation number, starting at 1
+    title: str
+    source_type: SourceType
+    url: str | None # Link shown to the visitor; None when therte is notthing to link to
+    passages: list[Passage] = field(default_factory=list)
 
-    purchase_date: Optional[date] = None
+    def to_event(self) -> dict[str, object]:
+        """
+        Return public part of this source for the 'sources' stream event.
 
-# Define the CustomerQuery model that inherits from UserInput
-class CustomerQuery(UserInput):
-    priority: str = Field(..., description="Priority level: low, medium, high")
-    category: Literal['refund_request', 'information_request', 'other'] = Field(..., description="Query category")
-    is_complaint: bool = Field(..., description="Whether this is a complaint")
-    tags: List[str] = Field(..., description="Relevant keyword tags")
+        Example output: {"n":1, "title": "About us", "type": "web", "url":"https://..."}
+        The passage text is not included because the widget never needs it.
+        """
 
-# Define our input data as JSON string and validate it using our model
-user_input_json = '''
-                    {
-                    "name": "joe",
-                    "email": "joe@example.com",
-                    "query": "I ordered a new computer monitor and it arrived with screen cracked. This is the second time this has happened. I need a replacement ASAP.",
-                    "ordered_id": "12345",
-                    "purchase_date": "2025-12-31"
-
-                    }
-'''
-
-# Validate the user_input_json by creating UserInput instance
-user_input = UserInput.model_validate_json(user_input_json)
-print("="*60)
-print(f"User input validation: {user_input}")
-
-
-# Build prompt and anthropic API 
-prompt = (
-    f"Analyze the following customer query: {user_input}"
-    f"and provide a structured response."
-)
-
-
-# Load environment variables
-load_dotenv()
-
-client = OpenAI()
-
-
-response = client.chat.completions.parse(
-    model="gpt-4o-mini",
-    messages=[{
-        'role': 'user',
-        'content': prompt
-    }],
-    response_format=CustomerQuery # applying pydantic directly to an API call
-)
-
-print("="*100)
-response_content = response.choices[0].message.content
-# Inspect the returned structured data
-print(f"type: {type(response_content)}") # class <str>.
-print("*"*100)
-print(response_content) # return json string, but not guaranteed to be valid instance of our data model
+        return {"n": self.n, "title": self.title, "type": self.source_type, "url": self.url}
 
 
 
-# Advanced usage and inspection
-# Validate the response I got from the LLM
-print("^"*100)
-valid_data = CustomerQuery.model_validate_json(response_content)
-print(f"Type: {type(valid_data)}\n\n")
-print(valid_data.model_dump_json(indent=2)) # convert Pydantic V2 model into JSON-ecoded string
+# Hold the tokjen count for one answer. stream() fills it in when the stream ends, which why it is not frozen, and the counts go into the chat_completed log for cost tracking
+@dataclass
+class TokenUsage:
+    """
+    Token counts for one answer. The chat model fills this when the stream ends.
+    """
+    prompt_tokens: int = 0
+    completion_tokens: int = 0  # includes reasoning tokens on reasoning model
+    reasoning_tokens: int = 0
+    finish_reason: str | None = None # "stop", "length" or "content_filter"
 
-
-# Note: LLM providers are returning a pydantic model to us as a response type. LLM providers are makking data validation in their end before sending back a response.
-
-
-# Better approach -  no need validation required from our end 
-response_content_2 = client.responses.parse(
-    model="gpt-4o-mini",
-    input=[
-        {'role':'user', 'content':prompt}
-    ],
-    text_format=CustomerQuery
-)
-# check response APU call
-print("#"*100)
-print(f"type: {type(response_content_2.output_parsed)}") # instance of CustomerQuery model ~API return a valid data
-print(response_content_2.model_dump_json(indent=2)) # OpenAI handling construction of JSON + handling data validation before response to us
-
-# I use pydantic data directly to API calls to LLM providers
-# I use Pydantic model models to validate output directly from LLM
-# By defining expected output schema with Pydantic and passing directly to the API
-# I can eliminate manual parsing and receive well-formatted responses in a single API call  
-# I can use pydantic model on tool calling that pass to an LLM in an API call which allow LLM to give back the exact parameters I need to call the tool uses function or API
 
